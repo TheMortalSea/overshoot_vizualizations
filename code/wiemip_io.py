@@ -29,6 +29,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import units as U
 import wiemip_registry as wr
 import xarray as xr
 from wiemip_registry.core import WIEFile
@@ -194,14 +195,12 @@ def load(
             with xr.open_dataset(file.path, decode_timedelta=False) as ds:
                 for name in ("landfrac", "sftlf"):
                     if name in ds and "landfrac" not in da.coords:
-                        lf = standardise(ds[name].load())
-                        if float(lf.max()) > 1.0:
-                            lf = lf / 100.0
-                        da = da.assign_coords(landfrac=(("lat", "lon"), lf.values))
+                        lf = standardise(ds[name].load())     # raw values; see units.fraction
+                        da = da.assign_coords(landfrac=(("lat", "lon"), lf.values, dict(lf.attrs)))
                         break
                 if "area" in ds and "area" not in da.coords:
-                    ar = standardise(ds["area"].load())
-                    da = da.assign_coords(area=(("lat", "lon"), ar.values))
+                    ar = standardise(ds["area"].load())       # raw values; see units.area_m2
+                    da = da.assign_coords(area=(("lat", "lon"), ar.values, dict(ar.attrs)))
         except Exception:
             pass
 
@@ -215,7 +214,7 @@ def global_total(
     simulation: str,
     factorial: str | None = None,
 ):
-    """Global total via the registry's own weighting (Pg C for carbon stocks).
+    """Global total via the registry's own weighting (units as the registry returns them).
 
     This uses `WIEFile.latitudinal_sum()`, which applies the weighting the
     modelling group intended, so prefer it over hand-rolled area weighting.
@@ -230,8 +229,8 @@ def global_total(
 def get_cell_area(obj) -> xr.DataArray:
     """Grid-cell area in m^2.
 
-    If the object carries its own `area` field (km^2, as CLM ships) it is used.
-    Otherwise falls back to the exact spherical formula from the lat/lon grid.
+    If the object carries its own `area` field it is used, converted to m^2
+    (km^2 or m^2 detected by comparison with the spherical area). Otherwise falls back to the exact spherical formula from the lat/lon grid.
     For weighted aggregation of registry data, prefer `WIEFile.latitudinal_sum()`.
     """
     has_area = (
@@ -240,16 +239,22 @@ def get_cell_area(obj) -> xr.DataArray:
         or "area" in getattr(obj, "variables", {})
     )
     if has_area:
-        return (obj["area"] * 1.0e6).rename("cell_area_m2")  # km^2 -> m^2
+        # Not every model ships km^2: scale by comparison with the spherical area.
+        return U.area_m2(obj["area"], _spherical_area(obj))[0].rename("cell_area_m2")
 
+    return _spherical_area(obj)
+
+
+def _spherical_area(obj) -> xr.DataArray:
+    """Exact spherical cell area (m^2) from a regular lat/lon grid."""
     lat = obj["lat"]
     lon = obj["lon"]
     dlat = float(np.abs(np.diff(lat.values)).mean())
     dlon = float(np.abs(np.diff(lon.values)).mean())
 
     # Exact spherical band area: R^2 * dlon * (sin(lat_north) - sin(lat_south)).
-    north = np.deg2rad(lat.values + dlat / 2.0)
-    south = np.deg2rad(lat.values - dlat / 2.0)
+    north = np.deg2rad(np.clip(lat.values + dlat / 2.0, -90.0, 90.0))
+    south = np.deg2rad(np.clip(lat.values - dlat / 2.0, -90.0, 90.0))
     band = EARTH_RADIUS_M**2 * np.deg2rad(dlon) * (np.sin(north) - np.sin(south))
 
     return xr.DataArray(
@@ -263,10 +268,9 @@ def get_cell_area(obj) -> xr.DataArray:
 def get_landfrac(obj):
     """Land fraction per cell, or None when the object does not provide one."""
     for container in (getattr(obj, "variables", {}), getattr(obj, "coords", {})):
-        if "landfrac" in container:
-            return obj["landfrac"]
-        if "sftlf" in container:
-            return obj["sftlf"]
+        for name in ("landfrac", "sftlf"):
+            if name in container:
+                return U.fraction(obj[name], name)[0]
 
     # Fallback: check underlying NetCDF dataset if obj carries its source path
     path = getattr(obj, "attrs", {}).get("wiemip_path")
@@ -275,14 +279,200 @@ def get_landfrac(obj):
             with xr.open_dataset(path, decode_timedelta=False) as ds:
                 for name in ("landfrac", "sftlf"):
                     if name in ds:
-                        lf = standardise(ds[name].load())
-                        if float(lf.max()) > 1.0:
-                            lf = lf / 100.0
-                        return lf
+                        return U.fraction(standardise(ds[name].load()), name)[0]
         except Exception:
             pass
 
     return None
+
+
+# --------------------------------------------------------------------------
+# Land weights: cell area x land fraction, with provenance
+# --------------------------------------------------------------------------
+#
+# Order of preference (first one that works wins):
+#   1. adapter.area_weight_path   -- Tom's per-model override (CLM, ORCHIDEE).
+#   2. registry variable "sftlf"  -- for several models this resolves to a
+#                                    static file holding landfrac/landFrac/
+#                                    land/sftlf (+ often `area`).
+#   3. fields embedded in the data file itself (what `load()` attaches).
+#   4. spherical area, land fraction 1 on cells that hold data.
+# The chosen source is recorded in `LandWeights.source` so it can be written
+# into output attributes and checked per model.
+
+LANDFRAC_NAMES = ("landfrac", "landFrac", "sftlf", "CONTFRAC", "contfrac", "land")
+AREA_NAMES = ("area", "Areas", "areacella", "cell_area")
+LAND_AREA_NAMES = ("landArea",)
+
+
+@dataclass
+class LandWeights:
+    """Cell area (m2) and land fraction (0-1) on a grid.
+
+    The only unit steps here are the two the weighting needs (see units.py):
+    percent land fraction -> 0-1 and km2 cell area -> m2. Each is listed in
+    `notes` when it happens.
+    """
+    area_m2: xr.DataArray      # full cell area, m2
+    landfrac: xr.DataArray     # 0..1
+    source: str                # where the land fraction came from
+    notes: tuple[str, ...] = ()
+
+    @property
+    def land_area_m2(self) -> xr.DataArray:
+        out = (self.area_m2 * self.landfrac.fillna(0.0)).rename("land_area")
+        out.attrs["units"] = U.AREA_UNIT
+        return out
+
+
+def _on_grid(field: xr.DataArray, grid: xr.DataArray) -> xr.DataArray | None:
+    """Return `field` on grid's lat/lon (exact or nearest within half a cell)."""
+    field = standardise(field)
+    if "time" in field.dims:
+        field = field.isel(time=0)
+    field = field.squeeze(drop=True)
+    if set(field.dims) != {"lat", "lon"}:
+        return None
+    if field.shape == (grid.lat.size, grid.lon.size) and np.allclose(
+        field.lat.values, grid.lat.values
+    ) and np.allclose(field.lon.values, grid.lon.values):
+        return field.assign_coords(lat=grid.lat, lon=grid.lon).transpose("lat", "lon")
+    dlat = float(np.abs(np.diff(grid.lat.values)).mean())
+    try:
+        out = field.reindex(
+            lat=grid.lat, lon=grid.lon, method="nearest", tolerance=dlat / 2
+        )
+    except Exception:
+        return None
+    return out.transpose("lat", "lon")
+
+
+def _weights_from_dataset(ds: xr.Dataset, grid: xr.DataArray, sph: xr.DataArray):
+    """(area_m2 | None, landfrac | None, notes) from any dataset."""
+    ds = standardise(ds)
+    area = landfrac = None
+    notes: list[str] = []
+
+    def on_grid(name):
+        f = _on_grid(ds[name], grid)
+        if f is not None:
+            f.attrs = dict(ds[name].attrs)          # keep units for units.py
+        return f
+
+    for name in AREA_NAMES:
+        if name in ds.variables:
+            a = on_grid(name)
+            if a is not None:
+                area, note = U.area_m2(a, sph, name)
+                notes += [note] if note else []
+                break
+    for name in LANDFRAC_NAMES:
+        if name in ds.variables:
+            lf = on_grid(name)
+            if lf is not None:
+                long_name = str(ds[name].attrs.get("long_name", "")).lower()
+                if "lake" in long_name or "ice" in long_name:
+                    notes.append(f"'{name}' long_name is '{long_name}' -- check it really is land fraction")
+                landfrac, note = U.fraction(lf, name)
+                notes += [note] if note else []
+                break
+    if landfrac is None:
+        for name in LAND_AREA_NAMES:
+            if name in ds.variables:
+                la = on_grid(name)
+                if la is not None:
+                    la_m2, note = U.area_m2(la, sph, name)
+                    notes += [note] if note else []
+                    landfrac = (la_m2 / (area if area is not None else sph)).clip(0, 1)
+                    notes.append(f"land fraction derived as {name}/area")
+                    break
+    return area, landfrac, notes
+
+
+def _adapter_for(model: str):
+    for m in wr.models:
+        if str(m) == str(model):
+            return m.adapter
+    return None
+
+
+def land_weights(
+    model: str,
+    forcing: str,
+    simulation: str,
+    grid: xr.DataArray,
+) -> LandWeights:
+    """Cell area and land fraction on `grid`'s lat/lon, best source first.
+
+    `grid` is any standardised DataArray from this run with lat/lon coords
+    (e.g. the soilT or alt field). Never raises for a missing land fraction:
+    it falls back to landfrac = 1 where `grid` has data, and says so.
+    """
+    sph = _spherical_area(grid)
+    notes: list[str] = []
+
+    # 1. Tom's area_weight_path override
+    adapter = _adapter_for(model)
+    path = None
+    if adapter is not None:
+        try:
+            path = adapter.area_weight_path
+        except Exception as e:  # property can fail to build a path
+            notes.append(f"area_weight_path failed: {type(e).__name__}: {e}")
+    if path is not None and Path(str(path)).exists():
+        try:
+            with xr.open_dataset(str(path), decode_times=False) as ds:
+                area, lf, wnotes = _weights_from_dataset(ds.load(), grid, sph)
+            notes += wnotes
+            if lf is not None:
+                return LandWeights(
+                    area if area is not None else sph, lf,
+                    f"area_weight_path: {path}", tuple(notes),
+                )
+            notes.append(f"area_weight_path {path} has no land-fraction field")
+        except Exception as e:
+            notes.append(f"area_weight_path unreadable: {type(e).__name__}")
+
+    # 2. registry 'sftlf' (static file, often also has `area`)
+    try:
+        f = retrieve("sftlf", model, forcing, simulation)
+        try:
+            with xr.open_dataset(str(f.path), decode_times=False) as ds:
+                area, lf, wnotes = _weights_from_dataset(ds.load(), grid, sph)
+        except Exception:
+            obj = f.read()
+            ds = obj.to_dataset(name="sftlf") if isinstance(obj, xr.DataArray) else obj
+            area, lf, wnotes = _weights_from_dataset(ds, grid, sph)
+        notes += wnotes
+        if lf is not None:
+            return LandWeights(
+                area if area is not None else sph, lf,
+                f"registry sftlf file: {f.path}", tuple(notes),
+            )
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        notes.append(f"sftlf lookup failed: {type(e).__name__}: {e}")
+
+    # 3. fields embedded in the data file
+    lf = get_landfrac(grid)
+    if lf is not None:
+        lf = _on_grid(lf, grid)
+    if lf is not None:
+        if "area" in grid.coords:
+            area, note = U.area_m2(grid["area"], sph, "embedded area")
+            notes += [note] if note else []
+        else:
+            area = sph
+        return LandWeights(area, lf, "embedded in data file", tuple(notes))
+
+    # 4. fallback
+    first = grid.isel(time=0) if "time" in grid.dims else grid
+    while first.ndim > 2:
+        first = first.isel({d: 0 for d in first.dims if d not in ("lat", "lon")})
+    lf = xr.where(first.notnull(), 1.0, 0.0).transpose("lat", "lon")
+    notes.append("no land fraction found: assumed 1 on every cell with data")
+    return LandWeights(sph, lf, "fallback: spherical area, landfrac=1", tuple(notes))
 
 
 # --------------------------------------------------------------------------

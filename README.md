@@ -1,228 +1,298 @@
+# WIEMIP permafrost and carbon analysis
+
+Tools for mapping permafrost year by year in WIEMIP climate-overshoot model
+runs, and for totalling the soil and vegetation carbon inside it. Everything
+reads model output through the `wiemip_registry` package, runs from one
+notebook on the JupyterHub, and writes CSV files whose column headers carry
+their units.
+
+## What it can do
+
+- **Map permafrost every year** for each model run, using either of two definitions:
+  - **Soil temperature:** soil at about 3 m stays at or below 0 °C all year, for at least two years in a row.
+  - **Active layer thickness (ALT):** the deepest summer thaw is 3 m or less.
+- **Report permafrost area** per year for each run.
+- **Total the carbon inside the permafrost area:** soil carbon above and below 1 m, total soil, vegetation, and soil plus vegetation.
+- **Break down vegetation carbon** into leaf, wood, root and other pools, with an optional per-plant-type (PFT) breakdown.
+- **Weight by land fraction** using Tom's `area_weight_path` files where a model has one, with fallbacks for the others.
+- **Summarise what each model provides:** which variables, soil depths and runs exist, and which definitions each model supports.
+- **Check the land weighting** model by model, flagging anything that needs a manual look.
+
+## Getting started
+
+### On the JupyterHub
+
 [Launch on the jupyterhub](https://wiemip-hub.org/hub/user-redirect/git-pull?repo=https%3A%2F%2Fgithub.com%2FTheMortalSea%2Fovershoot_vizualizations&branch=main&urlpath=lab%2Ftree%2Fovershoot_vizualizations%2Fnotebooks%2Frun_pipeline.ipynb)
 
-# WIEMIP permafrost charts
+After cloning:
 
-Scripts for comparing land-model output from the WIEMIP climate-overshoot experiments inside the
-RECCAP2 permafrost region. Three scripts make the charts:
+1. Open `notebooks/permafrost_extent.ipynb`.
+2. Run the setup cell. It should print the repo's `code/` folder, its `data/processed/` folder and the list of registered models.
+3. Edit the **Config** cell (models, forcings, simulations, thresholds).
+4. Run the cells in order.
 
-| Script | What it draws |
-|---|---|
-| `wiemip_extent_charts.py` | **Permafrost extent** over time (million km²): one chart per scenario with a line per model, plus one chart per model with a line per scenario |
-| `wiemip_soilc_charts.py` | **Soil carbon** over time (Pg C), above 1 m, below 1 m, or total: one chart per model with all its scenarios |
-| `wiemip_veg_charts.py` | **Vegetation carbon** over time (Pg C): one chart per model with all its scenarios |
+### Requirements
 
----
+The hub environment provides `wiemip_registry`, which is not part of this
+repo. The code also uses `numpy`, `pandas`, `xarray`, `netCDF4`, `cftime`,
+`matplotlib` and `openpyxl`.
 
-## 1. What you need
-
-**Files** (all in the same `code/` folder):
-
-| File | Role |
-|---|---|
-| `wiemip_io.py` | Reads data through the WIEMIP registry (`retrieve`, `standardise`, `Run`, ...). Required by all three scripts. |
-| `wiemip_charts.py` | Shared helpers: the RECCAP mask, area weighting, caching. Required by all three scripts. |
-| `wiemip_extent_charts.py`, `wiemip_soilc_charts.py`, `wiemip_veg_charts.py` | The three chart scripts. |
-
-**Expected folder layout** :
+## Repository layout
 
 ```
-overshoot_vizualizations/
-├── code/                  <- all the .py files above
+├── README.md
+├── .gitignore
+├── code/                         all Python modules (flat)
+│   ├── units.py                  every unit decision in the code (see "Units")
+│   ├── wiemip_io.py              registry access, grid helpers, land weights
+│   ├── permafrost_defs.py        the two permafrost definitions, depth handling
+│   ├── calc_permafrost_extent.py yearly permafrost maps and area per run
+│   ├── calc_carbon_series.py     soil and vegetation carbon inside the permafrost area
+│   ├── calc_veg_carbon.py        vegetation carbon by pool and by PFT
+│   ├── check_land_weights.py     per-model check of land-fraction sources
+│   ├── summarise_availability.py variable and depth overview workbook
+│   ├── audit_area_weights.py     Tom's audit of area_weight_path per model
+│   └── masks.py                  RECCAP2 permafrost outline
+├── notebooks/
+│   └── permafrost_extent.ipynb   runs everything, one cell per step
 ├── data/
-│   ├── RECCAP2_permafrost_regions_isimip3.nc     <- the region mask
-│   └── processed/         <- cached results, created automatically
-└── figures/               <- charts, created automatically
+│   ├── reference/                the model variable list used for the overview
+│   └── processed/                outputs (not committed)
+└── figures/                      plots (not committed)
 ```
 
-**Python environment:** `wiemip_registry` (the data registry), `numpy`, `pandas`, `xarray`,
-`matplotlib`, and `dask` (needed by the extent script only).
----
+The code finds the repo root as the folder above `code/`, so outputs always
+land in this repo's `data/processed/`, wherever it is cloned.
 
-## 2. Quick start (in a notebook)
+## How a run is identified
 
-If for some reason the run_pipline notebook does not look right or not working correctly. Make sure that the setup structure looks somewhat similar to the described below.
-(I am planning on setting up a different pipeline script for the single CLM tests we did at the beginning and the newly structured model comparisons, just not the priority yet)
-
-Use the same pattern for every script. This example uses the vegetation script.
-
-**Cell 1: import and reload.** Reloading matters: Python keeps old versions of modules in memory, so after
-you edit or replace a file you must reload it (or restart the kernel).
+Every calculation works on one **run**: a model, a forcing pattern and a simulation.
 
 ```python
-import importlib
-import wiemip_charts
-import wiemip_veg_charts as wvc
-importlib.reload(wiemip_charts)
-importlib.reload(wvc)
+from wiemip_io import Run
+run = Run("CLM", "ukesm", "hl")     # model, forcing ("ukesm", "ipsl", "gfdl"), simulation
 ```
 
-**Cell 2: look before you load anything.** `--check-only` shows which models and scenarios exist, without
-reading any data. It is fast.
+Outputs for that run go to `data/processed/clm_ukesm_hl/`.
 
-```python
-wvc.main(["--io-module", "wiemip_io", "--forcing", "ukesm", "--scenarios", "all", "--check-only"])
-```
+## The notebook, cell by cell
 
-**Cell 3: make the charts.**
-
-```python
-res = wvc.main(["--io-module", "wiemip_io", "--forcing", "ukesm", "--scenarios", "all", "--history"])
-```
-
-Charts are saved in `figures/` and also displayed in the notebook. Everything in `main([...])` is a
-command-line flag, so the same flags work from a terminal: `python wiemip_veg_charts.py --forcing ukesm ...`
-
----
-
-## 3. The scripts
-
-### `wiemip_veg_charts.py`: vegetation carbon
-
-Regional total of `cVeg` (Pg C) for each model that has it, one chart per model, all scenarios on it.
-
-```python
-import wiemip_veg_charts as wvc
-res = wvc.main(["--io-module", "wiemip_io", "--forcing", "gfdl", "--scenarios", "all",
-                "--history", "--anomaly"])
-```
-
-Saved to `figures/vegc_<forcing>/`. Returns `res["series"][model][scenario]` (annual series) and
-`res["hist"][model]`.
-
-### `wiemip_soilc_charts.py`: soil carbon
-
-Regional soil carbon (Pg C), one chart per model **and** depth selection. Choose the selection with `--parts`:
-
-| `--parts` value | Meaning |
+| Cell | What it does |
 |---|---|
-| `above1m` | Carbon in the top 1 m (default) |
-| `below1m` | Carbon below 1 m (default) |
-| `total` | Whole-column soil carbon (`cSoil`), available for most models |
+| 0. Setup | Finds `code/`, imports the modules, reloads them when edited |
+| 1. Config | Models, forcings, simulations, depth and ALT settings, region |
+| 2. Availability overview | Rebuilds `WIEMIP_availability.xlsx` from the variable list |
+| 3. Land-fraction check | Which land-fraction source each model uses, and its total land area |
+| 4. Definition 1, one run | Soil-temperature permafrost for `TEST_RUN`, with a map and area series |
+| 4b. Depth sensitivity | Compares the depth options on one run |
+| 5. Definition 2, one run | ALT permafrost for `TEST_RUN`, compared with cell 4 |
+| 6. Batch | Both definitions for every configured run, cached to `data/processed/` |
+| 6b. Carbon | Soil and vegetation carbon inside the permafrost area, for every run |
+| 6c. Vegetation carbon | Vegetation pools and per-PFT carbon, for every run |
+| 7. Compare | Permafrost area over time per model, one panel per definition |
+| 8. Provenance | What each run actually used: depth, ALT source, land fraction, warnings |
+
+Cells 4, 4b and 5 are quick checks on one run; run them before the batch.
+Re-running the batch skips runs that are already cached unless
+`RECOMPUTE = True`.
+
+## Permafrost definitions
+
+### Definition 1: soil temperature (`soilt3m`)
+
+A cell is permafrost in a year if soil temperature at about 3 m is at or below
+0 °C in every month, and that year is part of a run of at least two frozen
+years. A single frozen year on its own doesn't count.
+
+Few models have a soil layer at exactly 3 m, so the depth is chosen with `mode`:
+
+| `mode` | Uses |
+|---|---|
+| `interp` (recommended) | Linear interpolation between the layers above and below 3 m, so every model is compared at the same depth |
+| `nearest` | The closest layer between 2 and 4 m |
+| `shallower` / `deeper` | The closest layer above / below 3 m |
+| `bracket` | Both layers around 3 m must be frozen; the strictest option |
+
+`max_gap` (default 2 m) limits how far apart the two layers can be for
+`interp` and `bracket`. `fallback` decides what happens where that isn't
+possible: use another mode, or `None` to leave the cell out. Per-model
+exceptions go in `permafrost_defs.DEPTH_OVERRIDES`. Cell 4b runs every mode on
+one run, so the spread can be reported as the uncertainty from the depth
+choice.
+
+### Definition 2: active layer thickness (`alt`)
+
+A cell is permafrost in a year if the year's maximum ALT is 3 m or less.
+
+- Models that provide ALT use the hub's `alt` variable directly.
+- Models without it get ALT calculated from the soil-temperature profile:
+  the depth where the warmest month crosses 0 °C.
+- Models mark "no permafrost" in different ways, such as CLM writing 42 m.
+  The code detects these placeholder values and counts those cells as
+  non-permafrost. If the placeholder is 3 m or less, so that it can't be told
+  apart from real permafrost, the code warns.
+
+### Older methods
+
+`reccap2` (the fixed RECCAP2 outline) and `soilt` (soil at 9.8 m below 0 °C
+all year) still work. They produce a 2024 map only, so carbon calculations on
+them always use a fixed area.
+
+## Carbon inside the permafrost area
+
+Both carbon scripts use the yearly permafrost maps, so run the extent step
+first with the same method. The `mask_mode` setting decides which area each
+year is summed over:
+
+- **`dynamic`:** each year's own permafrost area. The total falls as permafrost thaws.
+- **`fixed`:** the area of `base_year` (default 2024), every year. This shows
+  carbon change within the original permafrost region, so carbon in thawed
+  cells stays in the total.
+
+**Soil and total carbon** (`calc_carbon_series.py`):
+- Columns: `cSoilAbove1m`, `cSoilBelow1m`, `cSoilTotal`, `cVeg` and `cSoilVeg`.
+- `cSoilTotal` comes from `cSoil`, falling back to above plus below 1 m.
+- Columns a model doesn't provide are left out.
+
+**Vegetation carbon** (`calc_veg_carbon.py`):
+- Columns: `cVeg`, the pools (`cLeaf`, `cWood`, `cRoot`, `cOther`),
+  `pools_sum` and `cVeg_minus_pools`.
+- `cVeg_minus_pools` is about 0 when the pools add up to `cVeg`.
+- With `pft=True` it also writes carbon per PFT. Models store per-PFT carbon
+  in one of two ways (per m² of the PFT's own area, or per m² of grid cell).
+  The script checks both against `cVeg` and uses the one that matches.
+- Variables stored in flux units (for example kg C m⁻² s⁻¹) are skipped,
+  because they aren't stocks.
+
+## Land fraction
+
+Area is always land area: cell area × the fraction of the cell that is land.
+`wiemip_io.land_weights()` takes the land fraction from the first source that works:
+
+1. The model's `area_weight_path` file (Tom's per-model override), if it
+   exists and contains a land-fraction field.
+2. The model's `sftlf` file on the hub.
+3. Land fraction stored inside the data file.
+4. If none of those exist, the full cell area wherever there is data, with a warning.
+
+Each run records which source it used. `check_land_weights.py` lists, per
+model, Tom's path, the `sftlf` file, the fields found in each and the source
+actually used, and flags anything worth a manual look:
 
 ```python
-import wiemip_soilc_charts as wsc
-res = wsc.main(["--io-module", "wiemip_io", "--forcing", "gfdl", "--scenarios", "all",
-                "--parts", "above1m", "below1m", "--history", "--anomaly"])
+import check_land_weights as clw
+clw.main(forcing="ukesm", simulation="hl")
 ```
 
-How above/below 1 m is obtained (`--source`, default `auto`):
+## Units
 
-- **direct**: the model supplies `cSoilAbove1m` and `cSoilBelow1m` (e.g. CLM, CoLM, CLM_FATES).
-- **layers**: derived from soil carbon by layer (e.g. JULES). A layer that straddles 1 m is split in
-  proportion, assuming carbon is spread evenly within the layer.
-- Models with neither only get the `total` chart.
+**Outputs stay in the units of the model files.** Nothing is rescaled to
+Pg C, million km² or Kelvin. Every CSV column header carries its unit, so any
+conversion can be done on the CSV afterwards:
 
-The console prints a **consistency check** per model: above + below should equal the total soil carbon. A
-ratio far from 1 (the line ends in `<-- CHECK`) means one of those variables is not what its name says.
+```
+year,permafrost_extent [m2],cSoilTotal [kg C],cVeg [kg C],cSoilVeg [kg C]
+```
 
-Saved to `figures/soilc_<forcing>/`. Returns `res["series"][(model, part)][scenario]`.
+- **Area** is in m².
+- **Carbon** is the file's density summed over land area in m², so
+  "kg C m-2" becomes "kg C", and "g C m-2" stays "g C".
+- **Different units are never summed.** Values in different units are never
+  added together, and a column whose parts have different units is skipped,
+  with the reason recorded.
 
-### `wiemip_extent_charts.py`: permafrost extent
+Every unit decision is in **`code/units.py`**. Only two steps change a value,
+both because the area weighting needs them, and each is recorded in the run's
+notes when it happens:
 
-The generation of these charts does take significantly longer than the other two. That is just the nature of the extra calculation.
+1. A fraction in percent (land fraction, PFT cover) is divided by 100.
+2. A cell area in km² is multiplied by 10⁶, because carbon densities are per m².
 
-**Definition:** a grid cell is permafrost in a year if its annual-mean soil temperature at `--depth`
-(default 10 m) is at or below `--threshold` (default 0 °C), interpolated between soil layers. Extent is the
-area of those cells inside the region.
+Thresholds are put into the data's units instead of converting the data: for
+example, 0 °C is 273.15 for soil temperature in K and 0 for soil temperature
+in °C.
+
+## Outputs
+
+All outputs are written to `data/processed/<model>_<forcing>_<simulation>/`.
+
+| File | Contents |
+|---|---|
+| `permafrost_mask_<method>.nc` | Yearly permafrost map (0/1) and the land area used [m²] |
+| `permafrost_extent_<method>.csv` | `year`, `extent [m2]` |
+| `permafrost_<method>_info.json` | Depth or ALT source, land-fraction source, region, warnings |
+| `carbon_series_<method>_<mode>.csv` | `year`, permafrost extent, soil and vegetation carbon |
+| `veg_carbon_<method>_<mode>.csv` | `year`, permafrost extent, `cVeg`, pools and checks |
+| `veg_carbon_pft_<method>_<mode>.csv` | `year`, `pft`, vegetation carbon per PFT |
+| `*_info.json` (alongside each CSV) | Variables used, units, how composite columns were built, notes |
+
+`<method>` is `soilt3m` or `alt`, and `<mode>` is `dynamic` or `fixed2024`.
+
+The notebook also writes combined files to `data/processed/`:
+- `permafrost_extent_all.csv`
+- `carbon_series_all.csv`
+- `veg_carbon_all.csv`
+
+If models store a variable in different units, it appears in these files as
+separate columns, for example `cVeg [kg C]` and `cVeg [kg]`.
+
+Cached results can be read back in Python:
 
 ```python
-import wiemip_extent_charts as wec
-wec.main(["--io-module", "wiemip_io", "--check-only"])          # who qualifies, which scenarios
-res = wec.main(["--io-module", "wiemip_io", "--forcing", "gfdl",
-                "--scenarios", "l", "m", "ml", "hl", "--history"])
+import calc_permafrost_extent as cpe, calc_carbon_series as ccs
+years, extent_m2 = cpe.require_cached(run, "soilt3m")
+data, units = ccs.require_cached(run, "soilt3m", "dynamic", with_units=True)
 ```
 
-Two sets of charts are made, saved to `figures/ensemble_<forcing>/`:
+## Running from a terminal
 
-1. **One per scenario:** a line per model (needs at least `--min-models` models, default 2).
-2. **One per model:** a line per scenario, in the registry's scenario colours.
+Run these from the repo root:
 
-Things specific to this script:
+```bash
+python -u code/calc_permafrost_extent.py --model CLM --forcing ukesm --simulation hl --method soilt3m
+python -u code/calc_carbon_series.py     --model CLM --forcing ukesm --simulation hl --method soilt3m --mask-mode dynamic
+python -u code/calc_veg_carbon.py        --model CLM --forcing ukesm --simulation hl --method soilt3m --pft
+python code/check_land_weights.py        --forcing ukesm --simulation hl
+python code/summarise_availability.py    data/reference/wiemip_variable_dump.txt
+```
 
-- **Not every model can be used.** A model needs soil temperature down to about the chosen depth. The
-  `--check-only` output lists each model as `INCLUDED`, `INCLUDED (proxy)` or `excluded`, with the reason. A
-  *proxy* model (dashed line, `*` in the label) uses its deepest layer because the target depth falls
-  inside that layer. 
-- **It reads the files itself, not through the registry**, to keep memory low. This needs `dask`, only works
-  for **monthly** files, and takes the start year from file names like `...1951-2023.nc`. It does not fall
-  back to loading everything: if a file can't be opened lazily you get a clear error.
-- **List scenarios explicitly** (`--scenarios l m hl ...`). Unlike the other two scripts, it does not accept
-  `all`.
-- **Single-model test:** one model can't make a per-scenario chart, so add `--min-models 1`.
-- Depth rules and extras: `--depth`, `--tolerance`, `--threshold`, `--layer-depths MODEL=z1,z2,...` (for
-  models whose files lack layer depths), `--mean` (adds an ensemble-mean line), `--block-years` (lower it if
-  memory is tight).
+Add `--recompute` to rebuild cached outputs.
 
----
+## Model coverage
 
-## 4. Options common to the scripts
+Status from the variable list of December 2026; see `WIEMIP_availability.xlsx` for full detail.
 
-| Flag | Default | What it does |
+| Status | Soil temperature (~3 m) | ALT ≤ 3 m |
 |---|---|---|
-| `--io-module` | `wiemip_io` | Name of the module that reads the data |
-| `--models` | all registry models (extent: CLM, JULES, CoLM, CLM_FATES) | Models to include. Use the registry spelling, e.g. `LPX_Bern` |
-| `--forcing` | `ukesm` | Which climate forcing: `ukesm`, `ipsl`, `gfdl` (the registry also lists `stable`) |
-| `--scenarios` | `l m hl hl_cf ml ml_cf vl vl_cf` | Scenarios to look for, or `all` (veg and soil carbon only). Models only get the ones they have |
-| `--region` | `reccap` | `reccap` (permafrost region mask) or `global` |
-| `--mask-regions` | all | Only use these RECCAP region IDs, e.g. `--mask-regions 101 103 106 108` |
-| `--history` | off | Also compute and draw the historical run, in front of the scenarios |
-| `--hist-start` | `1950` | First historical year shown (`0` = everything). Applied when plotting only |
-| `--anomaly` | off | Plot change since `--base-year` instead of raw values (veg and soil carbon only) |
-| `--base-year` | `2024` | Reference year for `--anomaly` |
-| `--share-y` | off | Veg/soil carbon: put all charts on one y-axis. Extent shares by default; use `--free-y` to turn it off |
-| `--check-only` | off | Print what would be made; load no data |
-| `--refresh` | off | Ignore cached results and recompute |
+| Ready | CLM, CLM_FATES, CoLM, JULES, ORCHIDEE_MICT_CALIPSO, BEPS | CLM, CLM_FATES, BEPS (hub ALT); CoLM, JULES, ORCHIDEE (calculated) |
+| Ready with a caveat | | LPJ_EOSIM (ALT appears capped at 2 m) |
+| Needs layer depths | JSBACH, CARDAMOM_JPL, LPJ_EOSIM | JSBACH |
+| Needs grid coordinates | DVM_DOS_TEM | DVM_DOS_TEM |
+| Soil column too shallow | LPX_Bern (1.75 m), TEM (2.0 m) | |
+| No suitable data | BiomeE, DLEM, EDv3, CLASSIC, ELM, LPJmL6 | |
 
-**Anomaly mode:** each scenario has its own base-year value subtracted, so every scenario line starts at
-zero. The historical run has the mean of the scenarios' base-year values subtracted, so it joins them at
-zero. Cached results stay as raw values, so switching it on or off never recomputes anything.
+## Adding or fixing a model
 
----
+- **Layer depths missing:** once the modelling group confirms them, add the
+  layer depths in metres to `permafrost_defs.KNOWN_LAYER_DEPTHS`.
+- **Depth settings for one model:** add an entry to
+  `permafrost_defs.DEPTH_OVERRIDES`, for example `{"TEM": dict(mode="nearest")}`.
+- **Land fraction looks wrong:** run `check_land_weights.py` and read the
+  `flags` and `notes` columns.
 
-## 5. Ideas that explain the numbers
+## Known limitations
 
-- **Region:** the RECCAP2 permafrost mask (`data/RECCAP2_permafrost_regions_isimip3.nc`) is a 0.5° map of
-  region IDs (101, 103, 106, 108, 113). By default all IDs are combined into one permafrost region. The mask
-  is mapped onto each model's own grid by exact area overlap, so no model data is regridded.
-- **Totals:** Pg C values are cell area × region fraction × the model value, summed over the region.
-- **Scenarios:** names come from the registry (`l`, `m`, `ml`, `vl`, `hl`, ...). The suffix `_cf` marks a
-  counterfactual run of that scenario. Line colours always come from the registry's scenario colours.
-- **Forcing:** the climate pattern driving the experiment. Charts for different forcings are not
-  interchangeable, and not every model has every forcing.
-- **Historical run:** `hist`, which normally ends where the scenarios start (2024). A dotted line or shaded band marks
-  where the scenarios begin.
-
----
-
-## 6. Caching: why a second run is fast
-
-Each model/scenario result is saved as a small CSV, so re-plotting is instant. Files live in
-`data/processed/<model>_<forcing>_<scenario>/` (in lower case, e.g. `clm_gfdl_hl`) and the file name includes the variable and a short code for the
-mask, for example `cVeg_reccap-1a2b3c4d.csv` or `pfextent_z10_t0_reccap-1a2b3c4d.csv`.
-
-- Changing the mask or the region IDs creates new cache files automatically.
-- Changing the **permafrost depth or threshold** also creates new files (they are in the name).
-- Use `--refresh` if the **underlying data** changed, or if you suspect a stale result.
-
----
-
-## 7. Troubleshooting
-
-| What you see | Likely cause and fix |
-|---|---|
-| Behaviour doesn't match the code you just saved, or `main` is missing | Python is using an old copy. Restart the kernel, or reload `wiemip_charts` first and then the script. Check `module.__file__` points to the right folder |
-| `unexpected keyword argument 'mask_regions'` | An old `wiemip_charts.py` is loaded. Replace the file and restart the kernel |
-| `Nothing to chart ... add --min-models 1` (extent) | Fewer than two eligible models share a scenario. Use `--min-models 1` or add models |
-| `no variables found` / a model is skipped | Check the spelling against the registry (`wiemip_registry.models`), for example `LPX_Bern`, not `LPX-BERN` |
-| The mask line says nearly all cells are inside, or an area near 510 million km² | The mask is being read as the whole globe. Use the latest `wiemip_charts.py` |
-| Region area printed per model differs a lot from the native mask area | Something is wrong with the grid or mask; send the console output to the maintainer |
-| `FAILED (n): ...` lines at the end | A run failed. The **first** failure prints a full traceback: read that one |
-| `could not open soilT lazily` (extent) | `dask` missing, or the files aren't monthly / don't carry years in their names. The script stops on purpose instead of loading everything |
-| Out of memory | Lower `--block-years` (extent and soil carbon), run fewer models at once, or restart the kernel to free memory |
-| A model has no chart | It doesn't have that variable or scenario for the chosen forcing. Run `--check-only` to see why |
-
-**Reading the console output:** each script first prints a *plan* (which models and scenarios it found), then
-a `Mask ...` line (which region it is using), then *Computing...* with one line per model, and finally the
-saved filenames. A line ending in `<-- CHECK` or `FAILED` needs attention.
-
----
+- **Tested on synthetic data only so far.** The code has been tested on
+  synthetic data with a stand-in for the registry. Check results on the hub
+  before relying on them.
+- **Land fraction is not computed through Tom's weighting function.** It reads
+  the `area_weight_path` file directly rather than calling Tom's
+  `_compute_weights` or `latitudinal_sum`. Totals have not yet been compared
+  with Tom's.
+- **Northern Hemisphere by default.** Permafrost area is summed over the
+  Northern Hemisphere by default (`DOMAIN = "nh"`). Some models may give soil
+  temperatures under the Greenland ice sheet. `DOMAIN = "reccap2"` excludes
+  ice caps.
+- **Taliks are ignored in calculated ALT.** ALT calculated from soil
+  temperature uses the first frozen layer, so thawed zones below it are not
+  counted.
