@@ -39,6 +39,8 @@ from pathlib import Path
 
 import numpy as np
 import xarray as xr
+from xarray.backends import BackendArray
+from xarray.core import indexing
 
 import units as U
 import wiemip_io
@@ -204,54 +206,116 @@ def _prepare(da: xr.DataArray) -> xr.DataArray:
     return da
 
 
+class _StitchedTime(BackendArray):
+    """Several time chunks presented as one array, read only when indexed.
+
+    xr.concat would load every chunk into memory (without dask). This keeps
+    each chunk lazy: indexing a block of time steps reads just those steps
+    from the chunk(s) that hold them.
+    """
+
+    def __init__(self, pieces, piece_idx, local_idx):
+        self.pieces = pieces                  # lazy DataArrays, same dims, time first
+        self.piece_idx = piece_idx            # chunk number for each output time step
+        self.local_idx = local_idx            # time index within that chunk
+        self.shape = (len(piece_idx),) + tuple(pieces[0].shape[1:])
+        self.dtype = pieces[0].dtype
+
+    def __getitem__(self, key):
+        return indexing.explicit_indexing_adapter(
+            key, self.shape, indexing.IndexingSupport.OUTER, self._raw
+        )
+
+    def _raw(self, key):
+        k0, rest = key[0], tuple(key[1:])
+        sel = np.arange(self.shape[0])[k0]
+        scalar = np.ndim(sel) == 0
+        sel = np.atleast_1d(sel)
+        if sel.size == 0:
+            out_shape = (0,) + tuple(np.empty(self.shape[1:])[rest].shape)
+            return np.empty(out_shape, dtype=self.dtype)
+        p, loc = self.piece_idx[sel], self.local_idx[sel]
+        cuts = np.r_[0, np.nonzero(np.diff(p))[0] + 1, sel.size]
+        parts = []
+        for a, b in zip(cuts[:-1], cuts[1:]):
+            l = loc[a:b]
+            t = slice(int(l[0]), int(l[-1]) + 1) if np.all(np.diff(l) == 1) else l
+            parts.append(np.asarray(self.pieces[p[a]].variable[(t,) + rest].values))
+        out = parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
+        return out[0] if scalar else out
+
+
+def _stitch(pieces: list[xr.DataArray], order_piece: np.ndarray, order_local: np.ndarray,
+            year: np.ndarray, month: np.ndarray) -> xr.DataArray:
+    """One lazy DataArray from chunk pieces, in the given time order."""
+    first = pieces[0]
+    var = xr.Variable(
+        first.dims,
+        indexing.LazilyIndexedArray(_StitchedTime(pieces, order_piece, order_local)),
+        attrs=dict(first.attrs),
+    )
+    coords = {k: v for k, v in first.coords.items() if "time" not in v.dims}
+    coords.update(time=np.arange(order_piece.size), year=("time", year), month=("time", month))
+    return xr.DataArray(var, coords=coords, name=first.name)
+
+
+def _open_lazy(path, names):
+    """(dataset, variable) opened lazily; nothing is read until indexed."""
+    ds = xr.open_dataset(path, decode_times=False)
+    return ds, _pick_var(ds, names)
+
+
 def open_variable(run: Run, variable: str, names: tuple[str, ...]) -> Opened:
-    """Open every time chunk of a registry variable as one lazily-indexed array."""
+    """Open every time chunk of a registry variable as one lazily-read array.
+
+    Files are opened directly and lazily; the registry's own read is used only
+    when none of `names` is in the file. No data is loaded here: values are
+    read block by block by the code that uses them.
+    """
     file = wiemip_io.retrieve(variable, run.model, run.forcing, run.simulation)
     path = Path(str(file.path))
     paths = _chunk_paths(path)
     notes, datasets, pieces = [], [], []
+    if len(paths) > 1:
+        notes.append(f"{len(paths)} time chunks: " + ", ".join(p.name for p in paths))
 
-    if len(paths) == 1:
+    for p in paths:
         da = None
         try:
-            da = _pick_var(file.read(), names)   # registry handles renames (tsl, ALT, ...)
+            ds, da = _open_lazy(p, names)
+            datasets.append(ds)
         except Exception as e:
-            notes.append(f"registry read failed ({type(e).__name__}); opened file directly")
-        try:
-            ds = xr.open_dataset(path, decode_times=False)
-            datasets.append(ds)
-            if da is None:
-                da = _pick_var(ds, names)
-        except Exception:
-            pass
+            notes.append(f"{p.name}: direct open failed ({type(e).__name__})")
+        if da is None and len(paths) == 1:
+            try:
+                da = _pick_var(file.read(), names)    # registry handles renames
+                notes.append("variable read through the registry (may load the whole file)")
+            except Exception as e:
+                notes.append(f"registry read failed ({type(e).__name__})")
         if da is None:
-            raise KeyError(f"{run.tag}: none of {names} found in {path}")
+            raise KeyError(f"{run.tag}: none of {names} found in {p.name}")
         pieces.append(_prepare(da))
-    else:
-        notes.append(f"{len(paths)} time chunks: " + ", ".join(p.name for p in paths))
-        for p in paths:
-            ds = xr.open_dataset(p, decode_times=False)
-            datasets.append(ds)
-            da = _pick_var(ds, names)
-            if da is None:
-                raise KeyError(f"{run.tag}: none of {names} in chunk {p.name}")
-            pieces.append(_prepare(da))
 
-    da = pieces[0] if len(pieces) == 1 else xr.concat(pieces, dim="time")
-    # Drop duplicated (year, month) steps from overlapping chunks, keep order.
-    key = da["year"].values * 12 + da["month"].values
-    _, first = np.unique(key, return_index=True)
-    if first.size < key.size:
-        notes.append(f"dropped {key.size - first.size} duplicated time steps")
-    order = first        # np.unique: first occurrence of each key, sorted by (year, month)
-    da = da.isel(time=order).assign_coords(time=np.arange(order.size))
-
-    extra = [d for d in da.dims if d not in ("time", "lat", "lon")]
+    extra = [d for d in pieces[0].dims if d not in ("time", "lat", "lon")]
     if len(extra) > 1:
         raise ValueError(f"{run.tag}/{variable}: unexpected extra dims {extra}")
     level_dim = extra[0] if extra else None
     order_dims = ("time",) + ((level_dim,) if level_dim else ()) + ("lat", "lon")
-    da = da.transpose(*order_dims)
+    pieces = [pc.transpose(*order_dims) for pc in pieces]
+
+    # Time order across chunks; duplicated (year, month) steps keep their first occurrence.
+    year = np.concatenate([pc["year"].values for pc in pieces])
+    month = np.concatenate([pc["month"].values for pc in pieces])
+    piece_of = np.concatenate([np.full(pc.sizes["time"], i) for i, pc in enumerate(pieces)])
+    local = np.concatenate([np.arange(pc.sizes["time"]) for pc in pieces])
+    _, order = np.unique(year * 12 + month, return_index=True)
+    if order.size < year.size:
+        notes.append(f"dropped {year.size - order.size} duplicated time steps")
+
+    if len(pieces) == 1:
+        da = pieces[0].isel(time=order).assign_coords(time=np.arange(order.size))
+    else:
+        da = _stitch(pieces, piece_of[order], local[order], year[order], month[order])
     return Opened(da, level_dim, [str(p) for p in paths], datasets, notes)
 
 
