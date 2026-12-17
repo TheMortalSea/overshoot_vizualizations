@@ -265,11 +265,18 @@ def _open_lazy(path, names):
     return ds, _pick_var(ds, names)
 
 
-def open_variable(run: Run, variable: str, names: tuple[str, ...]) -> Opened:
+class RegistryReadSkipped(RuntimeError):
+    """The file cannot be opened directly and the registry read was not allowed."""
+
+
+def open_variable(run: Run, variable: str, names: tuple[str, ...],
+                  registry_fallback: bool = True) -> Opened:
     """Open every time chunk of a registry variable as one lazily-read array.
 
     Files are opened directly and lazily; the registry's own read is used only
-    when none of `names` is in the file. No data is loaded here: values are
+    when the file cannot be opened or none of `names` is in it. That read may
+    load the whole variable into memory, so callers that only need the grid
+    pass registry_fallback=False. No data is loaded here otherwise: values are
     read block by block by the code that uses them.
     """
     file = wiemip_io.retrieve(variable, run.model, run.forcing, run.simulation)
@@ -286,6 +293,11 @@ def open_variable(run: Run, variable: str, names: tuple[str, ...]) -> Opened:
             datasets.append(ds)
         except Exception as e:
             notes.append(f"{p.name}: direct open failed ({type(e).__name__})")
+        if da is None and len(paths) == 1 and not registry_fallback:
+            raise RegistryReadSkipped(
+                f"{run.tag}/{variable}: {p} cannot be opened directly; the registry read "
+                "(which may load the whole variable) was skipped"
+            )
         if da is None and len(paths) == 1:
             try:
                 da = _pick_var(file.read(), names)    # registry handles renames
@@ -712,7 +724,7 @@ def _alt_from_profile(tmax: np.ndarray, z: np.ndarray, freeze: float) -> np.ndar
     return np.where(has_data, alt, np.nan)
 
 
-def derive_alt_from_soilt(run: Run, block_years: int = 2) -> tuple[xr.DataArray, dict]:
+def derive_alt_from_soilt(run: Run, block_years: int = 1) -> tuple[xr.DataArray, dict]:
     """Annual ALT (m) from the soil-temperature profile."""
     op = open_variable(run, "soilT", SOILT_NAMES)
     depths, depth_src = resolve_depths(run, op)

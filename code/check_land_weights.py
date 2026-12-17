@@ -75,18 +75,26 @@ def _grid(model, forcing, simulation):
     import permafrost_defs as pf
 
     names = {"soilT": pf.SOILT_NAMES, "alt": pf.ALT_NAMES}
+    skipped = []
     for var in GRID_VARIABLES:
         try:
+            # Only the grid is needed: never fall back to the registry's own read,
+            # which can load a whole variable into memory.
             op = pf.open_variable(
-                wiemip_io.Run(model, forcing, simulation), var, names.get(var, (var,))
+                wiemip_io.Run(model, forcing, simulation), var, names.get(var, (var,)),
+                registry_fallback=False,
             )
+        except pf.RegistryReadSkipped:
+            skipped.append(var)
+            continue
         except Exception:
             continue
         g = op.da.isel(time=0)
         if op.level_dim:
             g = g.isel({op.level_dim: 0})
         return var, g
-    return None, None
+    return (f"none (file not openable directly: {', '.join(skipped)}; registry read skipped)"
+            if skipped else None), None
 
 
 def check(model: str, forcing: str, simulation: str, verbose: bool = True) -> dict:
@@ -123,9 +131,9 @@ def check(model: str, forcing: str, simulation: str, verbose: bool = True) -> di
         row["sftlf_path"] = f"ERROR: {type(e).__name__}"
 
     grid_var, grid = _grid(model, forcing, simulation)
-    row["grid_from"] = grid_var or "none found"
+    row["grid_from"] = grid_var if grid is not None else (grid_var or "none found")
     if grid is None:
-        row.update(resolved_source="(no grid: run has none of " + ", ".join(GRID_VARIABLES) + ")",
+        row.update(resolved_source="(no grid: " + (grid_var or "run has none of " + ", ".join(GRID_VARIABLES)) + ")",
                    land_area_m2=None, nh_land_area_m2=None,
                    landfrac_min=None, landfrac_max=None, notes="")
     else:
