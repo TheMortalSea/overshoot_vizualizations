@@ -137,7 +137,10 @@ class Integrator:
         units = str(op.da.attrs.get("units", ""))
         if U.is_flux(units):
             raise ValueError(f"units '{units}' look like a flux, not a stock")
-        return op, units
+        label, note = U.carbon_label(var, units)          # "kg m-2" -> "kg C m-2" label only
+        if note:
+            op.notes.append(note)
+        return op, label
 
     def setup(self, op):
         """Weights (m^2) and per-year cells on this variable's grid; valid years."""

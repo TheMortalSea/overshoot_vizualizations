@@ -143,6 +143,42 @@ def retrieve(
 
 # Standardisation
 
+# --------------------------------------------------------------------------
+# Grids without coordinates
+# --------------------------------------------------------------------------
+#
+# Some models write y/x dimensions with no latitude/longitude values
+# (DVM_DOS_TEM: y=123, x=720). For a regular lat/lon grid, give the centre of
+# the first cell and the spacing here; apply_grid_override() then attaches
+# lat/lon so everything downstream (area, land fraction, masks) works.
+# Find the values with infer_grid.py rather than guessing them; a wrong entry
+# puts the model's cells in the wrong place.
+#
+#   "MODEL": dict(ydim="y", xdim="x", lat0=<lat of y=0>, dlat=<+0.5 north / -0.5 south>,
+#                 lon0=<lon of x=0>, dlon=0.5, source="how it was determined")
+GRID_OVERRIDES: dict[str, dict] = {}
+
+
+def apply_grid_override(model: str, obj):
+    """Attach lat/lon to a y/x object for models listed in GRID_OVERRIDES."""
+    g = GRID_OVERRIDES.get(str(model))
+    if not g:
+        return obj
+    ydim, xdim = g.get("ydim", "y"), g.get("xdim", "x")
+    if ydim not in obj.dims or xdim not in obj.dims:
+        return obj
+    ny, nx = obj.sizes[ydim], obj.sizes[xdim]
+    lat = g["lat0"] + g["dlat"] * np.arange(ny)
+    lon = g["lon0"] + g["dlon"] * np.arange(nx)
+    if np.any(np.abs(lat) > 90):
+        raise ValueError(f"{model}: GRID_OVERRIDES gives latitudes beyond +/-90 ({lat.min()}..{lat.max()})")
+    obj = obj.rename({ydim: "lat", xdim: "lon"}).assign_coords(
+        lat=("lat", lat, {"units": "degrees_north"}), lon=("lon", lon, {"units": "degrees_east"})
+    )
+    obj.attrs["grid_override"] = g.get("source", "GRID_OVERRIDES")
+    return obj
+
+
 def standardise(obj):
     """Put a WIEMIP Dataset or DataArray on the same conventions.
 
@@ -178,7 +214,7 @@ def load(
 ) -> xr.DataArray:
     """Read a variable (native units) from the registry with standardised coords."""
     file = retrieve(variable, model, forcing, simulation, factorial)
-    da = _clean_attrs(standardise(file.read()))
+    da = _clean_attrs(standardise(apply_grid_override(model, file.read())))
     da.attrs.update(
         {
             "wiemip_model": str(model),
@@ -201,6 +237,8 @@ def load(
                 if "area" in ds and "area" not in da.coords:
                     ar = standardise(ds["area"].load())       # raw values; see units.area_m2
                     da = da.assign_coords(area=(("lat", "lon"), ar.values, dict(ar.attrs)))
+        except MemoryError:
+            raise                       # never hide running out of memory
         except Exception:
             pass
 
@@ -268,18 +306,28 @@ def _spherical_area(obj) -> xr.DataArray:
 def get_landfrac(obj):
     """Land fraction per cell, or None when the object does not provide one."""
     for container in (getattr(obj, "variables", {}), getattr(obj, "coords", {})):
-        for name in ("landfrac", "sftlf"):
+        for name in LANDFRAC_NAMES:
             if name in container:
                 return U.fraction(obj[name], name)[0]
 
-    # Fallback: check underlying NetCDF dataset if obj carries its source path
+    # Fallback: the data file the object came from (e.g. ORCHIDEE's CONTFRAC).
+    # Only the 2-D field is read, first time step.
     path = getattr(obj, "attrs", {}).get("wiemip_path")
     if path and Path(path).exists():
         try:
-            with xr.open_dataset(path, decode_timedelta=False) as ds:
-                for name in ("landfrac", "sftlf"):
+            with xr.open_dataset(path, decode_times=False) as ds:
+                for name in LANDFRAC_NAMES:
                     if name in ds:
-                        return U.fraction(standardise(ds[name].load()), name)[0]
+                        f = ds[name]
+                        tdims = [d for d in f.dims if d in ("time", "time_counter", "t")]
+                        if tdims:
+                            f = f.isel({d: 0 for d in tdims})
+                        out = standardise(f.load())
+                        out.attrs = dict(ds[name].attrs)
+                        out.attrs["found_in"] = f"{name} in {path}"
+                        return U.fraction(out, name)[0].assign_attrs(found_in=f"{name} in {path}")
+        except MemoryError:
+            raise                       # never hide running out of memory
         except Exception:
             pass
 
@@ -342,29 +390,42 @@ def _on_grid(field: xr.DataArray, grid: xr.DataArray) -> xr.DataArray | None:
         out = field.reindex(
             lat=grid.lat, lon=grid.lon, method="nearest", tolerance=dlat / 2
         )
+    except MemoryError:
+        raise                       # never hide running out of memory
     except Exception:
         return None
     return out.transpose("lat", "lon")
 
 
 def _weights_from_dataset(ds: xr.Dataset, grid: xr.DataArray, sph: xr.DataArray):
-    """(area_m2 | None, landfrac | None, notes) from any dataset."""
-    ds = standardise(ds)
+    """(area_m2 | None, landfrac | None, notes) from any dataset.
+
+    `ds` can be a lazily opened file of any size (area_weight_path is often a
+    full data file): only the 2-D area / land-fraction fields are read, one
+    time step each.
+    """
     area = landfrac = None
     notes: list[str] = []
 
     def on_grid(name):
-        f = _on_grid(ds[name], grid)
+        field = ds[name]
+        tdims = [d for d in field.dims if d in ("time", "time_counter", "t")]
+        if tdims:
+            field = field.isel({d: 0 for d in tdims})   # static field: first step only
+        f = _on_grid(field.load(), grid)                # reads this 2-D field only
         if f is not None:
-            f.attrs = dict(ds[name].attrs)          # keep units for units.py
+            f.attrs = dict(ds[name].attrs)              # keep units for units.py
         return f
 
     for name in AREA_NAMES:
         if name in ds.variables:
             a = on_grid(name)
             if a is not None:
-                area, note = U.area_m2(a, sph, name)
-                notes += [note] if note else []
+                try:
+                    area, note = U.area_m2(a, sph, name)
+                    notes += [note] if note else []
+                except ValueError as e:
+                    notes.append(str(e))        # e.g. 0.4x the cell area: use the spherical area instead
                 break
     for name in LANDFRAC_NAMES:
         if name in ds.variables:
@@ -410,6 +471,7 @@ def land_weights(
     """
     sph = _spherical_area(grid)
     notes: list[str] = []
+    awp_area = None            # cell area from area_weight_path when it lacks a land fraction
 
     # 1. Tom's area_weight_path override
     adapter = _adapter_for(model)
@@ -417,19 +479,28 @@ def land_weights(
     if adapter is not None:
         try:
             path = adapter.area_weight_path
+        except MemoryError:
+            raise                       # never hide running out of memory
         except Exception as e:  # property can fail to build a path
             notes.append(f"area_weight_path failed: {type(e).__name__}: {e}")
     if path is not None and Path(str(path)).exists():
         try:
             with xr.open_dataset(str(path), decode_times=False) as ds:
-                area, lf, wnotes = _weights_from_dataset(ds.load(), grid, sph)
+                area, lf, wnotes = _weights_from_dataset(ds, grid, sph)   # lazy: no full load
             notes += wnotes
             if lf is not None:
                 return LandWeights(
                     area if area is not None else sph, lf,
                     f"area_weight_path: {path}", tuple(notes),
                 )
-            notes.append(f"area_weight_path {path} has no land-fraction field")
+            if area is not None:
+                awp_area = area
+                notes.append(f"area_weight_path {path}: cell area used; it has no land-fraction "
+                             "field, so land fraction is taken from the next source")
+            else:
+                notes.append(f"area_weight_path {path} has no land-fraction field")
+        except MemoryError:
+            raise                       # never hide running out of memory
         except Exception as e:
             notes.append(f"area_weight_path unreadable: {type(e).__name__}")
 
@@ -438,19 +509,23 @@ def land_weights(
         f = retrieve("sftlf", model, forcing, simulation)
         try:
             with xr.open_dataset(str(f.path), decode_times=False) as ds:
-                area, lf, wnotes = _weights_from_dataset(ds.load(), grid, sph)
+                area, lf, wnotes = _weights_from_dataset(ds, grid, sph)   # lazy: no full load
+        except MemoryError:
+            raise                       # never hide running out of memory
         except Exception:
             obj = f.read()
             ds = obj.to_dataset(name="sftlf") if isinstance(obj, xr.DataArray) else obj
             area, lf, wnotes = _weights_from_dataset(ds, grid, sph)
         notes += wnotes
         if lf is not None:
-            return LandWeights(
-                area if area is not None else sph, lf,
-                f"registry sftlf file: {f.path}", tuple(notes),
-            )
+            area = area if area is not None else (awp_area if awp_area is not None else sph)
+            return LandWeights(area, lf, f"registry sftlf file: {f.path}"
+                               + (" (area from area_weight_path)" if awp_area is not None else ""),
+                               tuple(notes))
     except FileNotFoundError:
         pass
+    except MemoryError:
+        raise                       # never hide running out of memory
     except Exception as e:
         notes.append(f"sftlf lookup failed: {type(e).__name__}: {e}")
 
@@ -459,12 +534,15 @@ def land_weights(
     if lf is not None:
         lf = _on_grid(lf, grid)
     if lf is not None:
+        found = lf.attrs.get("found_in", "data file")
         if "area" in grid.coords:
             area, note = U.area_m2(grid["area"], sph, "embedded area")
             notes += [note] if note else []
         else:
-            area = sph
-        return LandWeights(area, lf, "embedded in data file", tuple(notes))
+            area = awp_area if awp_area is not None else sph
+        return LandWeights(area, lf, f"embedded: {found}"
+                           + (" (area from area_weight_path)" if awp_area is not None else ""),
+                           tuple(notes))
 
     # 4. fallback
     first = grid.isel(time=0) if "time" in grid.dims else grid
@@ -472,6 +550,8 @@ def land_weights(
         first = first.isel({d: 0 for d in first.dims if d not in ("lat", "lon")})
     lf = xr.where(first.notnull(), 1.0, 0.0).transpose("lat", "lon")
     notes.append("no land fraction found: assumed 1 on every cell with data")
+    if awp_area is not None:
+        return LandWeights(awp_area, lf, "fallback: area_weight_path area, landfrac=1", tuple(notes))
     return LandWeights(sph, lf, "fallback: spherical area, landfrac=1", tuple(notes))
 
 

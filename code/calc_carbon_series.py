@@ -125,15 +125,17 @@ def load_mask(run: Run, method: str):
         if built not in (None, method):
             raise ValueError(f"{path.name} was built with {built!r}, not {method!r}")
     with xr.open_dataset(path) as ds:
-        mask = ds["permafrost"].load().fillna(0).astype("f8")
+        mask = ds["permafrost"].load().fillna(0).astype("u1")      # 0/1, 1 byte per cell
         if "land_area_Mkm2" in ds:
             raise ValueError(f"{path.name} was written by an earlier version (land area in M km2): "
                              "rebuild it with calc_permafrost_extent.main(run, method, recompute=True)")
         land = ds["land_area"].load() if "land_area" in ds else None
         domain = str(ds.attrs.get("domain", "global"))
-    # Same region the extent was summed over (stored with the mask), so the
-    # carbon and permafrost_extent columns describe the same cells.
-    mask = mask * pf.domain_mask(mask, domain)
+        ice = str(ds.attrs.get("ice_caps_excluded", "no")).startswith("yes")
+    # Same region the extent was summed over (stored with the mask), including
+    # whether ice caps were removed, so carbon and extent describe the same cells.
+    mask = mask * pf.domain_mask(mask, domain, exclude_ice_caps=ice).astype("u1")   # 1 byte per cell
+    domain = domain + (" without ice caps" if ice else "")
     return mask, land, str(path), domain
 
 
@@ -175,6 +177,7 @@ def integrate(
     units_in = str(da.attrs.get("units", ""))
     if U.is_flux(units_in):
         raise ValueError(f"units '{units_in}' look like a flux, not a stock")
+    label, label_note = U.carbon_label(variable, units_in)   # "kg m-2" -> "kg C m-2" label only
     grid = da.isel(time=0).drop_vars(["time", "year", "month"], errors="ignore")
 
     m = _align(mask, grid, "permafrost mask")
@@ -217,8 +220,8 @@ def integrate(
             out.append(np.nansum(annual * weight * cells))          # density x m2, unscaled
     info = {
         "variable": variable, "units_in_file": units_in or "(none)",
-        "units": U.integrated_unit(units_in), "land_weights": land_src,
-        "files": op.paths, "notes": op.notes,
+        "units": U.integrated_unit(label), "land_weights": land_src,
+        "files": op.paths, "notes": op.notes + ([label_note] if label_note else []),
     }
     return years, np.array(out), info
 

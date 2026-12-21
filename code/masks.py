@@ -21,7 +21,11 @@ import wiemip_io
 from wiemip_io import PROCESSED_DIR
 
 RAW_DIR = wiemip_io.PROJECT_ROOT / "data" / "raw"
-RECCAP2_FILE = RAW_DIR / "RECCAP2_permafrost_regions_isimip3.nc"
+REFERENCE_DIR = wiemip_io.PROJECT_ROOT / "data" / "reference"
+_RECCAP2_NAME = "RECCAP2_permafrost_regions_isimip3.nc"
+# data/reference/ is committed to git (see .gitignore); data/raw/ is the old location.
+RECCAP2_FILE = next((d / _RECCAP2_NAME for d in (REFERENCE_DIR, RAW_DIR) if (d / _RECCAP2_NAME).exists()),
+                    REFERENCE_DIR / _RECCAP2_NAME)
 LEGACY_MASK_NC = PROCESSED_DIR / "permafrost_mask.nc"   # shared, pre-Run file
 MASK_YEAR = 2024
 

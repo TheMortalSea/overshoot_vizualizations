@@ -51,17 +51,31 @@ def split_header(col: str) -> tuple[str, str]:
 # --------------------------------------------------------------------------
 
 def fraction(da, name: str = "fraction"):
-    """(fraction on 0-1, note). Percent (units '%' or values > 1) is divided by 100."""
+    """(fraction on 0-1, notes as one string).
+
+    - Values below 0 or above 100 cannot be a fraction or a percent: they are
+      fill values the file did not declare (e.g. 1e20 over ocean), set to
+      missing. This runs first, so a fill value cannot make a 0-1 field look
+      like percent.
+    - Then percent is divided by 100: when units are '%', or when the
+      remaining values go above 1 (and so must be on 0-100).
+    """
     da = da.astype("f8")
     units = str(da.attrs.get("units", "")).strip()
-    note = ""
+    notes = []
+    bad = (da < -1e-6) | (da > 100.0 + 1e-6)
+    n_bad = int(bad.sum())
+    if n_bad:
+        notes.append(f"{name}: {n_bad} cells outside 0-100 treated as missing (undeclared fill values)")
+        da = da.where(~bad)
     if units == "%":
         da = da / 100.0
-        note = f"{name}: units '%' divided by 100 to give 0-1"
+        notes.append(f"{name}: units '%' divided by 100 to give 0-1")
     elif float(da.max(skipna=True)) > 1.0 + 1e-6:
         da = da / 100.0
-        note = f"{name}: values above 1 (units '{units}') treated as percent, divided by 100"
-    return da.clip(0.0, 1.0), note
+        notes.append(f"{name}: values up to {float(da.max(skipna=True)) * 100:.4g} (units '{units}') "
+                     "treated as percent, divided by 100")
+    return da.clip(0.0, 1.0), "; ".join(notes)
 
 
 # --------------------------------------------------------------------------
@@ -76,11 +90,17 @@ def area_m2(area, reference_m2, name: str = "area"):
     ratio = float(np.nanmedian((a / reference_m2).where(a > 0).values))
     if not np.isfinite(ratio):
         raise ValueError(f"{name} field has no positive values")
-    if 0.2 < ratio < 5.0:
+    if 0.9 < ratio < 1.1:
         return a, ""
-    if 0.2e-6 < ratio < 5.0e-6:
+    if 0.9e-6 < ratio < 1.1e-6:
         return a * 1.0e6, f"{name}: km2 (units '{area.attrs.get('units', '')}') multiplied by 1e6 to m2"
-    raise ValueError(f"{name} does not look like m2 or km2 (ratio to spherical area {ratio:.3g})")
+    # A full cell area matches the spherical area to within ~10 %. Anything else is
+    # not the cell area of this grid (land-only area, another grid, other units):
+    # refuse it, so the caller falls back to the spherical area and says why.
+    raise ValueError(
+        f"{name} is {ratio:.3g}x the spherical cell area of this grid (expected ~1, or ~1e-6 "
+        f"for km2; units '{area.attrs.get('units', '')}'): not this grid's cell area, not used"
+    )
 
 
 # --------------------------------------------------------------------------
@@ -100,6 +120,26 @@ def integrated_unit(density_units: str) -> str:
         return f"(unknown: '{u}') * m2"
     stripped = _PER_M2.sub("", u).strip()
     return stripped if stripped != u else f"{u} * m2"
+
+
+_MASS_PER_M2 = {"kg m-2": "kg C m-2", "kg m^-2": "kg C m-2", "kg m**-2": "kg C m-2", "kg/m2": "kg C m-2",
+                "g m-2": "g C m-2", "g m^-2": "g C m-2", "g m**-2": "g C m-2", "g/m2": "g C m-2"}
+
+
+def carbon_label(variable: str, units: str) -> tuple[str, str]:
+    """(units label, note) for a carbon stock. Label only: the value is unchanged.
+
+    WIEMIP follows the CMIP convention that a carbon pool (cVeg, cSoil, cLeaf ...)
+    in "kg m-2" is kilograms of carbon per m2, i.e. the same as "kg C m-2". Some
+    models write one form, some the other, which would split one variable into
+    two columns ("cVeg [kg]" and "cVeg [kg C]"). Carbon variables are labelled
+    "kg C m-2" (or "g C m-2") either way.
+    """
+    u = (units or "").strip()
+    if variable.startswith("c") and u in _MASS_PER_M2:
+        new = _MASS_PER_M2[u]
+        return new, f"{variable}: units '{u}' labelled '{new}' (CMIP carbon-pool convention; value unchanged)"
+    return u, ""
 
 
 def is_flux(units: str) -> bool:

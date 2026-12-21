@@ -73,6 +73,15 @@ DEPTH_HELPER_VARIABLES: dict[str, tuple[str, str, str]] = {
     "BEPS": ("cPoolVr", "soil_layer_top_depth", "soil_layer_bottom_depth"),
 }
 
+# Yearly values stamped exactly at 1 January 00:00 are ambiguous: some tools
+# stamp the start of the averaging period (1 Jan 2024 = year 2024), others the
+# end (1 Jan 2025 = year 2024). Set "end" for a model whose yearly files are
+# end-stamped; such values are moved back one year. Without a setting they are
+# kept on the stamped year and a note asks you to check.
+#   CoLM: yearly cSoil/cVeg run from 2025-01-01 to 2301-01-01 while its monthly
+#         soilT starts mid-January 2024, so the yearly stamps mark year ends.
+ANNUAL_TIME_STAMP: dict[str, str] = {"CoLM": "end"}
+
 # Physically impossible soil temperatures are fill values (BiomeE -1e5, VISIT -9999).
 VALID_K = (150.0, 400.0)
 
@@ -187,6 +196,29 @@ def _chunk_paths(path: Path) -> list[Path]:
     return sibs or [path]
 
 
+def _annual_jan1_stamps(da: xr.DataArray, years: np.ndarray) -> bool:
+    """True for a yearly series whose every time stamp is 1 January 00:00."""
+    if np.unique(years).size != years.size or years.size < 2:
+        return False                                  # not one value per year
+    t = da["time"]
+    if np.issubdtype(t.dtype, np.datetime64) or t.dtype == object:
+        dates = list(t.values)
+    else:
+        units = str(t.attrs.get("units") or t.encoding.get("units") or "")
+        if "since" not in units or units.lower().startswith("year"):
+            return False                              # plain year numbers: no day to check
+        import cftime
+
+        cal = str(t.attrs.get("calendar") or t.encoding.get("calendar") or "standard")
+        dates = cftime.num2date(np.asarray(t.values, "f8"), units, calendar=cal,
+                                only_use_cftime_datetimes=True)
+    try:
+        return all(d.month == 1 and d.day == 1 and d.hour == 0 and d.minute == 0 for d in dates)
+    except AttributeError:
+        d64 = np.asarray(dates, dtype="datetime64[m]")
+        return bool(np.all(d64 == d64.astype("datetime64[Y]")))
+
+
 def _prepare(da: xr.DataArray) -> xr.DataArray:
     """time dim name, (year, month) coords, integer time index, lat/lon conventions."""
     for alias in TIME_DIM_ALIASES:
@@ -195,13 +227,16 @@ def _prepare(da: xr.DataArray) -> xr.DataArray:
     if "time" not in da.dims:
         raise ValueError(f"no time dimension in {da.name} (dims {da.dims})")
     years, months = year_month(da)
+    jan1 = _annual_jan1_stamps(da, years)
     da = da.assign_coords(time=np.arange(da.sizes["time"]))
     da = da.assign_coords(year=("time", years), month=("time", months))
     da = wiemip_io.standardise(da)
+    da.attrs["_annual_jan1_stamps"] = int(jan1)
     if not all(d in da.dims for d in SPATIAL_DIMS):
         raise UnsupportedGrid(
-            f"{da.name}: dims {da.dims} are not lat/lon -- needs regridding or "
-            "lat/lon coordinates before area weighting"
+            f"{da.name}: dims {da.dims} are not lat/lon. If this is a regular lat/lon grid "
+            "without coordinates, run infer_grid.py and add the result to "
+            "wiemip_io.GRID_OVERRIDES"
         )
     return da
 
@@ -291,6 +326,8 @@ def open_variable(run: Run, variable: str, names: tuple[str, ...],
         try:
             ds, da = _open_lazy(p, names)
             datasets.append(ds)
+        except MemoryError:
+            raise                       # never hide running out of memory
         except Exception as e:
             notes.append(f"{p.name}: direct open failed ({type(e).__name__})")
         if da is None and len(paths) == 1 and not registry_fallback:
@@ -302,10 +339,13 @@ def open_variable(run: Run, variable: str, names: tuple[str, ...],
             try:
                 da = _pick_var(file.read(), names)    # registry handles renames
                 notes.append("variable read through the registry (may load the whole file)")
+            except MemoryError:
+                raise                       # never hide running out of memory
             except Exception as e:
                 notes.append(f"registry read failed ({type(e).__name__})")
         if da is None:
             raise KeyError(f"{run.tag}: none of {names} found in {p.name}")
+        da = wiemip_io.apply_grid_override(run.model, da)      # y/x -> lat/lon where configured
         pieces.append(_prepare(da))
 
     extra = [d for d in pieces[0].dims if d not in ("time", "lat", "lon")]
@@ -314,6 +354,16 @@ def open_variable(run: Run, variable: str, names: tuple[str, ...],
     level_dim = extra[0] if extra else None
     order_dims = ("time",) + ((level_dim,) if level_dim else ()) + ("lat", "lon")
     pieces = [pc.transpose(*order_dims) for pc in pieces]
+
+    # Yearly series stamped at 1 January: shift if the model is configured as end-stamped.
+    if any(pc.attrs.get("_annual_jan1_stamps") for pc in pieces):
+        if ANNUAL_TIME_STAMP.get(run.model) == "end":
+            pieces = [pc.assign_coords(year=("time", pc["year"].values - 1)) for pc in pieces]
+            notes.append("yearly values stamped 1 January of the following year (end of period): "
+                         "moved back one year (ANNUAL_TIME_STAMP)")
+        else:
+            notes.append("yearly values are stamped 1 January 00:00: kept on the stamped year. If they "
+                         "mark the END of each year, set ANNUAL_TIME_STAMP['" + run.model + "'] = 'end'")
 
     # Time order across chunks; duplicated (year, month) steps keep their first occurrence.
     year = np.concatenate([pc["year"].values for pc in pieces])
@@ -328,6 +378,7 @@ def open_variable(run: Run, variable: str, names: tuple[str, ...],
         da = pieces[0].isel(time=order).assign_coords(time=np.arange(order.size))
     else:
         da = _stitch(pieces, piece_of[order], local[order], year[order], month[order])
+    da.attrs["wiemip_path"] = str(paths[0])      # lets wiemip_io.get_landfrac look in the data file
     return Opened(da, level_dim, [str(p) for p in paths], datasets, notes)
 
 
@@ -391,6 +442,8 @@ def resolve_depths(run: Run, op: Opened) -> tuple[xr.DataArray, str]:
                 mid = wiemip_io.standardise(mid.rename({ldim[0]: lev})).transpose(lev, "lat", "lon")
                 mid = mid.assign_coords(lat=da.lat, lon=da.lon)
                 return mid, f"per-cell midpoints of {top}/{bot} in {var} file"
+        except MemoryError:
+            raise                       # never hide running out of memory
         except Exception as e:
             raise DepthUnavailable(f"{run.model}: depth helper {var} unreadable: {e}") from e
 
@@ -843,19 +896,51 @@ def permafrost_alt(
 # Extent
 # --------------------------------------------------------------------------
 
-def domain_mask(grid: xr.DataArray, domain: str) -> np.ndarray:
-    """'nh' (lat > 0, as the 9.8 m method), 'global', or 'reccap2' (RECCAP2 outline > 0, no ice caps)."""
+# Ice sheets and ice caps (Greenland, Arctic ice caps) are RECCAP2 region 113.
+# Some models simulate frozen ground under them (JULES, ORCHIDEE), others mask
+# glaciers out (CLM, CLM_FATES, CoLM). Excluding the region for every model
+# keeps the totals comparable.
+EXCLUDE_ICE_CAPS = True
+ICE_CAP_REGIONS = [113]
+
+
+def ice_cap_mask(grid: xr.DataArray) -> np.ndarray:
+    """True where more than half the cell is RECCAP2 ice cap (region 113)."""
+    import masks
+
+    frac = masks.build_permafrost_mask(grid, regions=ICE_CAP_REGIONS, cache=False)
+    return np.asarray(frac.values) > 0.5
+
+
+def domain_mask_with_note(grid: xr.DataArray, domain: str, exclude_ice_caps: bool | None = None):
+    """(region mask, note on ice caps). domain: 'nh' (lat > 0), 'global' or 'reccap2'."""
     lat2d = np.broadcast_to(grid.lat.values[:, None], (grid.lat.size, grid.lon.size))
     if domain == "global":
-        return np.ones_like(lat2d, dtype=bool)
-    if domain == "nh":
-        return lat2d > 0.0
-    if domain == "reccap2":
+        m = np.ones_like(lat2d, dtype=bool)
+    elif domain == "nh":
+        m = lat2d > 0.0
+    elif domain == "reccap2":
         import masks
 
         frac = masks.build_permafrost_mask(grid, include_icecap=False, cache=False)
-        return np.asarray(frac.values) > 0.0
-    raise ValueError(f"unknown domain {domain!r}")
+        m = np.asarray(frac.values) > 0.0
+    else:
+        raise ValueError(f"unknown domain {domain!r}")
+    exclude = EXCLUDE_ICE_CAPS if exclude_ice_caps is None else exclude_ice_caps
+    if not exclude:
+        return m, "no (not requested)"
+    try:
+        ice = ice_cap_mask(grid)
+    except FileNotFoundError as e:
+        msg = f"no: RECCAP2 file missing, ice caps NOT excluded ({e})"
+        warnings.warn(msg)
+        return m, msg
+    return m & ~ice, f"yes: RECCAP2 region 113, {int((m & ice).sum())} cells removed"
+
+
+def domain_mask(grid: xr.DataArray, domain: str, exclude_ice_caps: bool | None = None) -> np.ndarray:
+    """Region mask; ice caps removed unless EXCLUDE_ICE_CAPS / exclude_ice_caps is False."""
+    return domain_mask_with_note(grid, domain, exclude_ice_caps)[0]
 
 
 def extent_series(
@@ -867,12 +952,14 @@ def extent_series(
     m = res.mask
     if weights is None:
         weights = wiemip_io.land_weights(res.info["model"], res.info["forcing"], res.info["simulation"], m)
-    w = weights.land_area_m2.values * domain_mask(m, domain)
+    region, ice_note = domain_mask_with_note(m, domain)
+    w = weights.land_area_m2.values * region
     res.info.update(
         {
             "landfrac_source": weights.source,
             "landfrac_notes": list(weights.notes),
             "domain": domain,
+            "ice_caps_excluded": ice_note,
             "extent_units": U.AREA_UNIT,
         }
     )

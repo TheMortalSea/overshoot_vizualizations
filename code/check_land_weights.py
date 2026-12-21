@@ -66,6 +66,8 @@ def _fields(path) -> tuple[str, str, str]:
                 lf += f" [{units}] '{long_name}'" if (units or long_name) else ""
             area = next((n for n in wiemip_io.AREA_NAMES if n in names), "")
             return ", ".join(ds.data_vars), lf, area
+    except MemoryError:
+        raise                       # never hide running out of memory
     except Exception as e:
         return f"(unreadable: {type(e).__name__})", "", ""
 
@@ -87,6 +89,8 @@ def _grid(model, forcing, simulation):
         except pf.RegistryReadSkipped:
             skipped.append(var)
             continue
+        except MemoryError:
+            raise                       # never hide running out of memory
         except Exception:
             continue
         g = op.da.isel(time=0)
@@ -114,6 +118,8 @@ def check(model: str, forcing: str, simulation: str, verbose: bool = True) -> di
             row["awp_exists"] = p is not None and os.path.exists(str(p))
             if row["awp_exists"]:
                 row["awp_vars"], row["awp_landfrac"], row["awp_area"] = _fields(p)
+        except MemoryError:
+            raise                       # never hide running out of memory
         except Exception as e:
             row["area_weight_path"] = f"ERROR: {type(e).__name__}: {e}"
             row["awp_exists"] = False
@@ -127,6 +133,8 @@ def check(model: str, forcing: str, simulation: str, verbose: bool = True) -> di
         row["sftlf_exists"] = bool(f.exists())
         if row["sftlf_exists"]:
             row["sftlf_vars"], row["sftlf_landfrac"], row["sftlf_area"] = _fields(f.path)
+    except MemoryError:
+        raise                       # never hide running out of memory
     except Exception as e:
         row["sftlf_path"] = f"ERROR: {type(e).__name__}"
 
@@ -149,6 +157,8 @@ def check(model: str, forcing: str, simulation: str, verbose: bool = True) -> di
                 landfrac_max=round(float(w.landfrac.max()), 3),
                 notes=" | ".join(w.notes),
             )
+        except MemoryError:
+            raise                       # never hide running out of memory
         except Exception as e:
             row.update(resolved_source=f"ERROR: {type(e).__name__}", notes=str(e)[:200],
                        land_area_m2=None, nh_land_area_m2=None,
